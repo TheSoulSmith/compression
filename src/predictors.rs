@@ -1,56 +1,45 @@
+use std::collections::HashMap;
 use std::marker::PhantomData;
 
 use crate::{Predictor, Token};
 
-pub struct Repetition<T> {
+pub struct Repetition<T: Token, const MAX_CONTEXT_LENGTH: usize> {
     tokens: Vec<usize>,
-    instances: Vec<Vec<usize>>,
+    // Keep each token's matching-context counts without rescanning all prior instances.
+    contexts: HashMap<Vec<usize>, Vec<(usize, usize)>>,
     _phantom: PhantomData<T>,
 }
 
-impl<T: Token> Predictor<T> for Repetition<T> {
+impl<T: Token, const MAX_CONTEXT_LENGTH: usize> Predictor<T> for Repetition<T, MAX_CONTEXT_LENGTH> {
     fn new() -> Self {
         Self {
             tokens: Vec::new(),
-            instances: std::iter::repeat_with(|| Vec::new())
-                .take(T::VARIANTS)
-                .collect(),
+            contexts: HashMap::new(),
             _phantom: PhantomData,
         }
     }
     fn push_token(&mut self, token_id: usize) {
-        self.instances[token_id].push(self.tokens.len());
+        for context_len in 0..=self.tokens.len().min(MAX_CONTEXT_LENGTH) {
+            let context = self.tokens[self.tokens.len() - context_len..].to_vec();
+            let counts = self.contexts.entry(context).or_default();
+            if let Some((_, count)) = counts.iter_mut().find(|(id, _)| *id == token_id) {
+                *count += 1;
+            } else {
+                counts.push((token_id, 1));
+            }
+        }
         self.tokens.push(token_id);
     }
     fn predict(&self) -> (Vec<usize>, usize) {
         let mut variant_probabilities = vec![1; T::VARIANTS];
-        std::thread::scope(|scope| {
-            let mut checks = Vec::new();
-            for variant in 0..T::VARIANTS {
-                for &instance in &self.instances[variant] {
-                    checks.push((
-                        variant,
-                        scope.spawn(move || {
-                            let mut probability = 1;
-                            for offset in 1..=instance {
-                                if self.tokens[instance.saturating_sub(offset)]
-                                    == self.tokens[self.tokens.len().saturating_sub(offset)]
-                                {
-                                    probability += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            probability
-                        }),
-                    ));
+        for context_len in 0..=self.tokens.len().min(MAX_CONTEXT_LENGTH) {
+            let context = &self.tokens[self.tokens.len() - context_len..];
+            if let Some(counts) = self.contexts.get(context) {
+                for &(variant, count) in counts {
+                    variant_probabilities[variant] += count;
                 }
             }
-            for (variant, check) in checks {
-                variant_probabilities[variant] +=
-                    check.join().expect("instance length check thread panicked");
-            }
-        });
+        }
 
         let mut probability = 0;
         let out = variant_probabilities
@@ -85,13 +74,53 @@ mod tests {
         }
     }
 
+    fn reference_prediction(tokens: &[usize]) -> (Vec<usize>, usize) {
+        let mut probabilities = vec![1; TwoTokens::VARIANTS];
+        for (index, &token_id) in tokens.iter().enumerate() {
+            let mut probability = 1;
+            for offset in 1..=index {
+                if tokens[index - offset] == tokens[tokens.len() - offset] {
+                    probability += 1;
+                } else {
+                    break;
+                }
+            }
+            probabilities[token_id] += probability;
+        }
+
+        let mut total = 0;
+        let cumulative = probabilities
+            .into_iter()
+            .map(|probability| {
+                total += probability;
+                total
+            })
+            .collect();
+        (cumulative, total)
+    }
+
     #[test]
-    fn predicts_cumulative_probabilities_after_parallel_instance_checks() {
-        let mut predictor = Repetition::<TwoTokens>::new();
+    fn predicts_cumulative_probabilities_from_matching_contexts() {
+        let mut predictor = Repetition::<TwoTokens, 16>::new();
         for token_id in [0, 1, 0] {
             predictor.push_token(token_id);
         }
 
         assert_eq!(predictor.predict(), (vec![3, 6], 6));
+    }
+
+    #[test]
+    fn matches_reference_scores_for_short_histories() {
+        for sequence in 0..256 {
+            let mut predictor = Repetition::<TwoTokens, 16>::new();
+            let mut tokens = Vec::new();
+            for index in 0..8 {
+                assert_eq!(predictor.predict(), reference_prediction(&tokens));
+                let token_id = (sequence >> index) & 1;
+                predictor.push_token(token_id);
+                tokens.push(token_id);
+            }
+            assert_eq!(predictor.predict(), reference_prediction(&tokens));
+        }
     }
 }

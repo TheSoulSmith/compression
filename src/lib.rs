@@ -113,6 +113,7 @@ pub struct Compressor<T: Token, P: Predictor<T>> {
 }
 
 impl<T: Token, P: Predictor<T>> Compressor<T, P> {
+    /// Create a new [`Compressor`], it can be used to compress things using the given predictor.
     pub fn new() -> Self {
         Self {
             bit_stream: BitStreamWrite::new(vec![0; 4]),
@@ -125,6 +126,15 @@ impl<T: Token, P: Predictor<T>> Compressor<T, P> {
         }
     }
 
+    /// Ingest data without compressing it, this can be used to provide standard knowledge that can increase the compressibility of specific kinds
+    /// of things.
+    pub fn ingest(&mut self, data: Vec<T>) {
+        for token in data {
+            self.predictor.push_token(token.id());
+        }
+    }
+
+    /// Push a token to the compressor, this will add that token to the compression stream.
     pub fn push(&mut self, token: T) {
         self.len += 1;
         let (probabilities, total) = self.predictor.predict();
@@ -165,6 +175,7 @@ impl<T: Token, P: Predictor<T>> Compressor<T, P> {
         }
     }
 
+    /// Finish compressing the last token and return the compressed data.
     pub fn finish(mut self) -> Vec<u8> {
         self.pending += 1;
         if self.low < RANGE_QUARTER {
@@ -192,20 +203,35 @@ pub struct Decompressor<T: Token, P: Predictor<T>> {
     bitstream: BitStreamRead,
     predictor: P,
     len: u32,
+    ingested_len: usize,
     _phantom: PhantomData<T>,
 }
 
 impl<T: Token, P: Predictor<T>> Decompressor<T, P> {
+    /// Create a new [`Decompressor`].
+    /// This can be used to decompress things compressed with a [`Compressor`].
     pub fn new(bytes: Vec<u8>) -> Self {
         let len = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
         Self {
             bitstream: BitStreamRead::new(bytes, 4),
             predictor: P::new(),
             len,
+            ingested_len: 0,
             _phantom: PhantomData,
         }
     }
 
+    /// Ingest some data.
+    /// The [`Decompressor`] should only ingest the exact same data that the corresponding [`Compressor`]
+    /// ingested, or it may produce distorted data or even the dreaded panic.
+    pub fn ingest(&mut self, data: Vec<T>) {
+        self.ingested_len += data.len();
+        for token in data {
+            self.predictor.push_token(token.id());
+        }
+    }
+
+    /// Decompress the data and return the [`Token`]s
     pub fn decompress(mut self) -> Vec<T> {
         let mut low = 0;
         let mut high = RANGE_TOP - 1;
@@ -255,7 +281,9 @@ impl<T: Token, P: Predictor<T>> Decompressor<T, P> {
             }
         }
 
-        self.predictor.tokens()
+        let mut out = self.predictor.tokens();
+        out.drain(0..self.ingested_len);
+        out
     }
 }
 
