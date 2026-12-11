@@ -13,6 +13,11 @@ pub trait Predictor<T: Token> {
     fn push_token(&mut self, token_id: usize);
     fn predict(&self) -> (Vec<usize>, usize);
     fn tokens(&self) -> Vec<T>;
+    fn ingest(&mut self, data: &Vec<T>) {
+        for token in data {
+            self.push_token(token.id());
+        }
+    }
 }
 
 const RANGE_TOP: u64 = 1 << 63;
@@ -128,10 +133,8 @@ impl<T: Token, P: Predictor<T>> Compressor<T, P> {
 
     /// Ingest data without compressing it, this can be used to provide standard knowledge that can increase the compressibility of specific kinds
     /// of things.
-    pub fn ingest(&mut self, data: Vec<T>) {
-        for token in data {
-            self.predictor.push_token(token.id());
-        }
+    pub fn ingest(&mut self, data: &Vec<T>) {
+        self.predictor.ingest(data);
     }
 
     /// Push a token to the compressor, this will add that token to the compression stream.
@@ -224,11 +227,9 @@ impl<T: Token, P: Predictor<T>> Decompressor<T, P> {
     /// Ingest some data.
     /// The [`Decompressor`] should only ingest the exact same data that the corresponding [`Compressor`]
     /// ingested, or it may produce distorted data or even the dreaded panic.
-    pub fn ingest(&mut self, data: Vec<T>) {
+    pub fn ingest(&mut self, data: &Vec<T>) {
         self.ingested_len += data.len();
-        for token in data {
-            self.predictor.push_token(token.id());
-        }
+        self.predictor.ingest(data);
     }
 
     /// Decompress the data and return the [`Token`]s
